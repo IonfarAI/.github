@@ -1,0 +1,160 @@
+name: Auto-merging PR publish
+description: >
+  Stage paths, commit, push, open a PR, and enable auto-merge — using a GitHub
+  App installation token so downstream workflows trigger normally (the default
+  GITHUB_TOKEN is suppressed by GitHub's recursion guard and would prevent CI
+  from running on the auto-PR).
+author: IonfarAI
+
+inputs:
+  token:
+    description: >
+      GitHub App installation token from actions/create-github-app-token. Must
+      NOT be GITHUB_TOKEN — the recursion guard would suppress CI on the PR.
+    required: true
+  paths:
+    description: Newline-separated git pathspecs to stage (missing paths tolerated).
+    required: true
+  branch-prefix:
+    description: Branch name prefix; the actual branch will be <prefix>-<run_id>.
+    required: false
+    default: auto/update
+  base:
+    description: Base branch for the PR (defaults to repo default branch).
+    required: false
+    default: ${{ github.event.repository.default_branch }}
+  commit-message:
+    description: Commit message body.
+    required: true
+  pr-title:
+    description: PR title.
+    required: true
+  pr-body:
+    description: PR body.
+    required: true
+  pr-labels:
+    description: Comma-separated label names to apply (labels must already exist on the repo).
+    required: false
+    default: ""
+  auto-merge:
+    description: Enable auto-merge on the PR.
+    required: false
+    default: "true"
+  merge-method:
+    description: Merge method (squash | merge | rebase).
+    required: false
+    default: squash
+  git-user-name:
+    description: git user.name for the commit.
+    required: false
+    default: github-actions[bot]
+  git-user-email:
+    description: git user.email for the commit.
+    required: false
+    default: 41898282+github-actions[bot]@users.noreply.github.com
+
+outputs:
+  changed:
+    description: "true if a PR was created; false if there were no staged changes."
+    value: ${{ steps.detect.outputs.changed }}
+  branch:
+    description: The branch that was pushed (empty if changed=false).
+    value: ${{ steps.push.outputs.branch }}
+  pr-number:
+    description: The created PR number (empty if changed=false).
+    value: ${{ steps.create.outputs.pr-number }}
+  pr-url:
+    description: The created PR URL (empty if changed=false).
+    value: ${{ steps.create.outputs.pr-url }}
+
+runs:
+  using: composite
+  steps:
+    - name: Configure git identity
+      shell: bash
+      run: |
+        git config user.name "${{ inputs.git-user-name }}"
+        git config user.email "${{ inputs.git-user-email }}"
+
+    - name: Stage paths
+      shell: bash
+      env:
+        PATHS_INPUT: ${{ inputs.paths }}
+      run: |
+        while IFS= read -r p; do
+          [ -z "$p" ] && continue
+          git add -A "$p" || true
+        done <<< "$PATHS_INPUT"
+
+    - name: Detect changes
+      id: detect
+      shell: bash
+      run: |
+        if git diff --staged --quiet; then
+          echo "changed=false" >> "$GITHUB_OUTPUT"
+          echo "no staged changes — nothing to publish"
+        else
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Commit and push
+      id: push
+      if: steps.detect.outputs.changed == 'true'
+      shell: bash
+      env:
+        TOKEN: ${{ inputs.token }}
+        COMMIT_MSG: ${{ inputs.commit-message }}
+        BRANCH_PREFIX: ${{ inputs.branch-prefix }}
+      run: |
+        branch="${BRANCH_PREFIX}-${GITHUB_RUN_ID}"
+        echo "branch=$branch" >> "$GITHUB_OUTPUT"
+        git checkout -b "$branch"
+        git commit -m "$COMMIT_MSG"
+        git push "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$branch"
+
+    - name: Create PR
+      id: create
+      if: steps.detect.outputs.changed == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        BASE: ${{ inputs.base }}
+        BRANCH: ${{ steps.push.outputs.branch }}
+        PR_TITLE: ${{ inputs.pr-title }}
+        PR_BODY: ${{ inputs.pr-body }}
+      run: |
+        url=$(gh pr create --base "$BASE" --head "$BRANCH" --title "$PR_TITLE" --body "$PR_BODY")
+        echo "pr-url=$url" >> "$GITHUB_OUTPUT"
+        number=$(gh pr view "$BRANCH" --json number --jq .number)
+        echo "pr-number=$number" >> "$GITHUB_OUTPUT"
+
+    - name: Apply labels
+      if: steps.detect.outputs.changed == 'true' && inputs.pr-labels != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        BRANCH: ${{ steps.push.outputs.branch }}
+        LABELS: ${{ inputs.pr-labels }}
+      run: |
+        IFS=',' read -ra LABEL_ARR <<< "$LABELS"
+        ARGS=()
+        for l in "${LABEL_ARR[@]}"; do
+          ARGS+=(--add-label "$(echo "$l" | xargs)")
+        done
+        gh pr edit "$BRANCH" "${ARGS[@]}"
+
+    - name: Enable auto-merge
+      if: steps.detect.outputs.changed == 'true' && inputs.auto-merge == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        BRANCH: ${{ steps.push.outputs.branch }}
+        METHOD: ${{ inputs.merge-method }}
+      run: |
+        case "$METHOD" in
+          squash) flag=--squash ;;
+          merge)  flag=--merge ;;
+          rebase) flag=--rebase ;;
+          *) echo "unknown merge-method: $METHOD" >&2; exit 1 ;;
+        esac
+        gh pr merge "$BRANCH" --auto --delete-branch "$flag"
